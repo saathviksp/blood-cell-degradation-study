@@ -1,14 +1,2 @@
-__pycache__/
-*.pyc
-
-venv/
-.env
-
-data/raw/
-data/processed/
-
-runs/
-
-*.pt
-
-.DS_Store
+﻿dataset/healthy/
+dataset/malaria/
