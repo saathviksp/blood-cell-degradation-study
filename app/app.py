@@ -1,5 +1,7 @@
 import os
 import sys
+import datetime
+import pandas as pd
 
 import cv2
 import numpy as np
@@ -161,6 +163,10 @@ uploaded_file = st.file_uploader(
 
 if uploaded_file:
 
+    # Initialize session state for expert reviews
+    if "reviewed_cells" not in st.session_state:
+        st.session_state.reviewed_cells = {}
+
     file_bytes = np.frombuffer(uploaded_file.read(), dtype=np.uint8)
     original_image = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
 
@@ -184,6 +190,17 @@ if uploaded_file:
         st.stop()
 
     st.success(f"✅ Blood smear detected — proceeding with analysis.")
+
+    # -------------------------------------------------
+    # Step 0.5: Blur/focus quality check
+    # -------------------------------------------------
+    gray_for_blur = cv2.cvtColor(original_image, cv2.COLOR_BGR2GRAY)
+    blur_score = cv2.Laplacian(gray_for_blur, cv2.CV_64F).var()
+    blur_threshold = 100.0
+    if blur_score < blur_threshold:
+        st.warning(f"⚠️ **Image appears out of focus (Blur score: {blur_score:.1f} < {blur_threshold}) — results may be unreliable.**")
+    else:
+        st.info(f"🔍 Focus quality check: Good (Blur score: {blur_score:.1f})")
 
     # -------------------------------------------------
     # Step 1: Preprocessing
@@ -229,10 +246,21 @@ if uploaded_file:
 
         overlap_info = overlap_results[i]
         needs_review = overlap_info["flagged"]
+
+        # Determine confidence band
+        conf_val = det["confidence"]
+        if conf_val >= 0.8:
+            conf_band = "High confidence"
+        elif conf_val >= 0.5:
+            conf_band = "Moderate"
+        else:
+            conf_band = "Low — verify manually"
+
         screening_result = classify_cell(
             features,
             yolo_class_name=det["class_name"],
             needs_review=needs_review,
+            confidence=conf_val
         )
 
         nearest_dist = overlap_info["nearest_distance_px"]
@@ -242,6 +270,7 @@ if uploaded_file:
             "Cell #": i + 1,
             "YOLO Class": det["class_name"],
             "Confidence": round(det["confidence"], 2),
+            "Confidence Band": conf_band,
             "Area": round(features["area"], 1) if features else None,
             "Circularity": round(features["circularity"], 3) if features else None,
             "Aspect Ratio": round(features["aspect_ratio"], 2) if features else None,
@@ -322,12 +351,77 @@ if uploaded_file:
         with col_info:
             row = rows[selected["cell_num"] - 1]
             st.markdown(f"**YOLO Class:** {row['YOLO Class']}")
-            st.markdown(f"**Confidence:** {row['Confidence']}")
+            st.markdown(f"**Confidence:** {row['Confidence']} ({row['Confidence Band']})")
             st.markdown(f"**Circularity:** {row['Circularity']}")
             st.markdown(f"**Solidity:** {row['Solidity']}")
             st.markdown(f"**Eccentricity:** {row['Eccentricity']}")
             st.markdown(f"**Pallor Ratio:** {row['Pallor Ratio']}")
             st.markdown(f"**Screening Result:** {row['Screening Result']}")
+
+            # -------------------------------------------------
+            # Expert Review Section inside zoom details
+            # -------------------------------------------------
+            st.write("---")
+            st.markdown("### 🛠️ Expert Review")
+            image_name = uploaded_file.name
+            review_key = (image_name, selected["cell_num"])
+            current_review = st.session_state.reviewed_cells.get(review_key)
+
+            # Helper function for logging validation to CSV
+            def log_validation(cell_num, label):
+                csv_path = os.path.join(ROOT_DIR, "data", "expert_validation.csv")
+                os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+                row_data = rows[cell_num - 1]
+                new_entry = {
+                    "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "Image Name": image_name,
+                    "Cell #": cell_num,
+                    "YOLO Class": row_data.get("YOLO Class"),
+                    "Confidence": row_data.get("Confidence"),
+                    "Confidence Band": row_data.get("Confidence Band"),
+                    "Area": row_data.get("Area"),
+                    "Circularity": row_data.get("Circularity"),
+                    "Aspect Ratio": row_data.get("Aspect Ratio"),
+                    "Solidity": row_data.get("Solidity"),
+                    "Convexity": row_data.get("Convexity"),
+                    "Eccentricity": row_data.get("Eccentricity"),
+                    "Pallor Ratio": row_data.get("Pallor Ratio"),
+                    "Screening Result": row_data.get("Screening Result"),
+                    "Expert Label": label
+                }
+                df = pd.DataFrame([new_entry])
+                if not os.path.exists(csv_path):
+                    df.to_csv(csv_path, index=False)
+                else:
+                    df.to_csv(csv_path, mode='a', header=False, index=False)
+
+            if current_review:
+                st.info(f"✅ Reviewed: **{current_review}**")
+                if st.button("🔄 Change Decision", key=f"change_{selected['cell_num']}"):
+                    del st.session_state.reviewed_cells[review_key]
+                    st.rerun()
+            else:
+                col_btn1, col_btn2 = st.columns(2)
+                with col_btn1:
+                    if st.button("👍 Confirm Abnormal", key=f"confirm_{selected['cell_num']}", use_container_width=True):
+                        log_validation(selected["cell_num"], "Confirmed Abnormal")
+                        st.session_state.reviewed_cells[review_key] = "Confirmed Abnormal"
+                        st.rerun()
+                with col_btn2:
+                    if st.button("👎 False Positive", key=f"fp_{selected['cell_num']}", use_container_width=True):
+                        log_validation(selected["cell_num"], "False Positive")
+                        st.session_state.reviewed_cells[review_key] = "False Positive"
+                        st.rerun()
+
+            # Display running total of reviewed cells
+            csv_path = os.path.join(ROOT_DIR, "data", "expert_validation.csv")
+            total_logged = 0
+            if os.path.exists(csv_path):
+                try:
+                    total_logged = sum(1 for _ in open(csv_path, 'r', encoding='utf-8')) - 1
+                except Exception:
+                    pass
+            st.caption(f"📊 Manually reviewed cells logged in database: **{total_logged}** (target: 50-100)")
 
         # Auto-grid: all flagged cell crops displayed at once below
         st.markdown("---")
@@ -407,3 +501,29 @@ if uploaded_file:
         "Image Quality is based on the fraction of flagged/review cells "
         "(an exploratory heuristic, not a validated clinical quality score)."
     )
+
+    # -------------------------------------------------
+    # Step 7: Expert Validation Log Viewer
+    # -------------------------------------------------
+    st.markdown("---")
+    st.subheader("📁 Expert Validation Database")
+    csv_path = os.path.join(ROOT_DIR, "data", "expert_validation.csv")
+    if os.path.exists(csv_path):
+        try:
+            val_df = pd.read_csv(csv_path)
+            with st.expander(f"View Validation Log ({len(val_df)} entries)"):
+                st.dataframe(val_df, use_container_width=True)
+                
+                # Download button
+                csv_data = val_df.to_csv(index=False).encode('utf-8')
+                st.download_button(
+                    label="📥 Download Validation Log (CSV)",
+                    data=csv_data,
+                    file_name="expert_validation_log.csv",
+                    mime="text/csv",
+                    key="download_validation_log"
+                )
+        except Exception as e:
+            st.error(f"Error loading validation log: {e}")
+    else:
+        st.info("No validation entries logged yet. Review flagged cells above to start building your database.")

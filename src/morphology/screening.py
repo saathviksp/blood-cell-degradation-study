@@ -78,7 +78,7 @@ def score_to_tier(score):
         return "Abnormal"
 
 
-def classify_cell(features, yolo_class_name=None, needs_review=False, score_threshold=3):
+def classify_cell(features, yolo_class_name=None, needs_review=False, score_threshold=3, confidence=None):
     """
     Combines YOLO's class prediction with a multi-feature shape score.
 
@@ -97,6 +97,7 @@ def classify_cell(features, yolo_class_name=None, needs_review=False, score_thre
         score_threshold: UNUSED when yolo_class_name is given — kept
             only for the old backward-compat path. RBC classification
             now uses the 3-tier score_to_tier() bands instead.
+        confidence: optional float confidence score of the YOLO detection.
 
     Returns:
         A human-readable screening label.
@@ -133,7 +134,16 @@ def classify_cell(features, yolo_class_name=None, needs_review=False, score_thre
         "gametocyte": "Gametocyte (malaria)",
     }
     if normalized in malaria_stages:
-        return malaria_stages[normalized]
+        base_label = malaria_stages[normalized]
+        if confidence is not None:
+            if confidence >= 0.8:
+                band = "High confidence"
+            elif confidence >= 0.5:
+                band = "Moderate"
+            else:
+                band = "Low — verify manually"
+            return f"{base_label} ({band})"
+        return base_label
 
     if normalized == "leukocyte":
         return "Leukocyte (WBC)"
